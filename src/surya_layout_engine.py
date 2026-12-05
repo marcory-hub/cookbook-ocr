@@ -9,6 +9,7 @@ to the layout block whose bbox contains the line center.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -53,6 +54,15 @@ REVIEW_LOW_CONF_BEGIN = (
     "<!-- BEGIN USER REVIEW NEEDED: low OCR confidence ({conf:.1f}) -->"
 )
 REVIEW_LOW_CONF_END = "<!-- END USER REVIEW NEEDED -->"
+REVIEW_FIGURE_BEGIN = "<!-- BEGIN USER REVIEW NEEDED: figure text -->"
+REVIEW_FIGURE_END = "<!-- END USER REVIEW NEEDED -->"
+
+_FIGURE_QTY_UNIT_RE = re.compile(
+    r"(?i)\b(?:\d+[./]?\d*|[¼½¾⅓⅔⅛⅜⅝⅞])\s*"
+    r"(?:cup|cups|tbsp|tsp|oz|lb|g|kg|ml|l|gram|grams|liter|liters|"
+    r"eetlepel|theelepel|ons|pond)\b"
+)
+_FIGURE_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]{2,}")
 
 DEFAULT_LOW_CONFIDENCE_THRESHOLD = 70.0  # mean line confidence 0-100 scale
 DEFAULT_CENTER_PAD = 6.0
@@ -76,6 +86,7 @@ class LayoutPageResult:
     layout_class: str
     dropped_headers: list[str] = field(default_factory=list)
     dropped_footers: list[str] = field(default_factory=list)
+    dropped_figure_text: list[str] = field(default_factory=list)
     orphan_count: int = 0
     low_confidence: bool = False
     block_labels: list[str] = field(default_factory=list)
@@ -208,17 +219,42 @@ def emit_table(lines: list[SuryaLine], *, y_tol: float = DEFAULT_ROW_Y_TOLERANCE
     return "\n".join(out)
 
 
+def _figure_text_reviewable(text: str) -> bool:
+    """True when dropped figure OCR looks like recipe text worth a review block."""
+    s = " ".join(text.split())
+    if len(s) < 40:
+        return False
+    words = _FIGURE_WORD_RE.findall(s)
+    if len(words) < 8 and not _FIGURE_QTY_UNIT_RE.search(s):
+        return False
+    if not words:
+        return False
+    distinct_ratio = len({w.lower() for w in words}) / len(words)
+    if distinct_ratio < 0.5:
+        return False
+    alpha_chars = sum(1 for c in s if c.isalpha())
+    if alpha_chars / max(len(s), 1) < 0.55:
+        return False
+    return len(words) >= 8 or bool(_FIGURE_QTY_UNIT_RE.search(s))
+
+
 def emit_figure(
     lines: list[SuryaLine],
     *,
     fig_id: str,
-) -> str:
-    parts = [FIGURE_OPEN.format(fig_id=fig_id)]
-    body = _smart_join([ln.text for ln in lines if ln.text.strip()])
-    if body:
-        parts.append(body)
-    parts.append(FIGURE_CLOSE)
-    return "\n".join(parts)
+) -> tuple[str, str | None]:
+    """Emit empty figure markers; optional USER REVIEW block for recipe-like text.
+
+    Returns (markdown_chunk, dropped_text_or_None).
+    """
+    dropped = _lines_text(lines)
+    parts = [
+        FIGURE_OPEN.format(fig_id=fig_id),
+        FIGURE_CLOSE,
+    ]
+    if dropped and _figure_text_reviewable(dropped):
+        parts.extend([REVIEW_FIGURE_BEGIN, dropped, REVIEW_FIGURE_END])
+    return "\n".join(parts), (dropped or None)
 
 
 def emit_caption(lines: list[SuryaLine]) -> str:
@@ -269,6 +305,7 @@ def assemble_layout_markdown(
 
     dropped_headers: list[str] = []
     dropped_footers: list[str] = []
+    dropped_figure_text: list[str] = []
     all_labels = [b.label for b in ordered]
 
     figures_for_nearest: list[tuple[int, LayoutBlock]] = [
@@ -310,7 +347,10 @@ def assemble_layout_markdown(
         if block.label in FIGURE_LABELS:
             fig_counter += 1
             fig_id = f"p{page_num:04d}-{fig_counter}" if page_num else f"fig-{fig_counter}"
-            chunks.append(emit_figure(block.lines, fig_id=fig_id))
+            fig_md, dropped = emit_figure(block.lines, fig_id=fig_id)
+            chunks.append(fig_md)
+            if dropped:
+                dropped_figure_text.append(dropped)
             cap = caption_by_figure_pos.get(block.position)
             if cap:
                 chunks.append(cap)
@@ -347,6 +387,7 @@ def assemble_layout_markdown(
         layout_class=infer_layout_class(all_labels),
         dropped_headers=[h for h in dropped_headers if h],
         dropped_footers=[f for f in dropped_footers if f],
+        dropped_figure_text=[t for t in dropped_figure_text if t],
         orphan_count=len(orphans),
         low_confidence=low_conf,
         block_labels=all_labels,

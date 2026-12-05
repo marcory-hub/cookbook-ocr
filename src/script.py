@@ -773,6 +773,7 @@ def ocr_pdf(
             bgr = correct_orientation(bgr)
             bgr_batch.append(bgr)
 
+        layout_results = None
         if engine_name == "surya-layout" and surya_layout_engine is not None:
             from surya_engine import SuryaEngine
 
@@ -831,7 +832,9 @@ def ocr_pdf(
                 page_outputs.append((clean_text(text), conf, mode))
 
         with tmp_path.open("a", encoding="utf-8") as f:
-            for pn, (cleaned, conf, mode) in zip(batch_pages, page_outputs):
+            for idx, (pn, (cleaned, conf, mode)) in enumerate(
+                zip(batch_pages, page_outputs)
+            ):
                 log.info(
                     "  page %3d/%d  conf=%.1f  mode=%s  chars=%d",
                     pn, total, conf, mode, len(cleaned),
@@ -839,10 +842,24 @@ def ocr_pdf(
                 f.write(f"\n## Page {pn}\n\n")
                 f.write(cleaned if cleaned else "_(no text detected)_")
                 f.write("\n")
-                _append_checkpoint(
-                    ckpt,
-                    {"page": pn, "conf": conf, "mode": mode, "chars": len(cleaned)},
-                )
+                ckpt_row: dict[str, Any] = {
+                    "page": pn,
+                    "conf": conf,
+                    "mode": mode,
+                    "chars": len(cleaned),
+                }
+                if engine_name == "surya-layout" and layout_results is not None:
+                    layout_row = layout_results[idx]
+                    ckpt_row["dropped_headers"] = list(
+                        getattr(layout_row, "dropped_headers", []) or []
+                    )
+                    ckpt_row["dropped_footers"] = list(
+                        getattr(layout_row, "dropped_footers", []) or []
+                    )
+                    ckpt_row["dropped_figure_text"] = list(
+                        getattr(layout_row, "dropped_figure_text", []) or []
+                    )
+                _append_checkpoint(ckpt, ckpt_row)
         if engine_name == "surya" and surya_engine is not None:
             from surya_engine import SuryaEngine
 
