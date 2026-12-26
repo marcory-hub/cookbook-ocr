@@ -143,8 +143,16 @@ def _append_checkpoint(checkpoint_path: Path, record: dict[str, Any]) -> None:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def done_checkpoint_path(checkpoint_path: Path) -> Path:
+    return checkpoint_path.with_suffix(".done.jsonl")
+
+
 def _finalize_tmp(tmp_path: Path, out_path: Path, checkpoint_path: Path | None) -> None:
-    """Promote ``.tmp`` markdown to final path after fsync."""
+    """Promote ``.tmp`` markdown to final path after fsync.
+
+    The finished checkpoint moves to ``*.done.jsonl``: it holds the per-page
+    confidence, and a leftover checkpoint would look like a run to resume.
+    """
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(tmp_path, os.O_RDONLY)
     try:
@@ -162,7 +170,7 @@ def _finalize_tmp(tmp_path: Path, out_path: Path, checkpoint_path: Path | None) 
         finally:
             os.close(dir_fd)
     if checkpoint_path is not None and checkpoint_path.exists():
-        checkpoint_path.unlink()
+        checkpoint_path.replace(done_checkpoint_path(checkpoint_path))
 
 
 # ---------- rasterization ----------

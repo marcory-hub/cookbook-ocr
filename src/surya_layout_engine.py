@@ -57,11 +57,6 @@ REVIEW_LOW_CONF_END = "<!-- END USER REVIEW NEEDED -->"
 REVIEW_FIGURE_BEGIN = "<!-- BEGIN USER REVIEW NEEDED: figure text -->"
 REVIEW_FIGURE_END = "<!-- END USER REVIEW NEEDED -->"
 
-_FIGURE_QTY_UNIT_RE = re.compile(
-    r"(?i)\b(?:\d+[./]?\d*|[¼½¾⅓⅔⅛⅜⅝⅞])\s*"
-    r"(?:cup|cups|tbsp|tsp|oz|lb|g|kg|ml|l|gram|grams|liter|liters|"
-    r"eetlepel|theelepel|ons|pond)\b"
-)
 _FIGURE_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]{2,}")
 
 DEFAULT_LOW_CONFIDENCE_THRESHOLD = 70.0  # mean line confidence 0-100 scale
@@ -209,33 +204,74 @@ def emit_list_item(lines: list[SuryaLine]) -> str:
     return f"- {text}"
 
 
+def _overlaps_x(a: tuple[float, float], b: tuple[float, float]) -> bool:
+    """True when two x-ranges share more than a fifth of the narrower one."""
+    shared = min(a[1], b[1]) - max(a[0], b[0])
+    return shared > 0.2 * min(a[1] - a[0], b[1] - b[0])
+
+
+def _table_columns(rows: list[list[SuryaLine]]) -> list[tuple[float, float]]:
+    """Return the x-range of each column, left to right.
+
+    Narrow cells go first. A wider cell that touches two columns joins them,
+    unless a row has a cell in both: then it is a cell that spans columns.
+    """
+    cells = sorted(
+        ((ln.bbox[0], ln.bbox[2], r) for r, row in enumerate(rows) for ln in row),
+        key=lambda cell: cell[1] - cell[0],
+    )
+    columns: list[tuple[tuple[float, float], set[int]]] = []
+    for x0, x1, r in cells:
+        hits = [col for col in columns if _overlaps_x((x0, x1), col[0])]
+        used = [row for col in hits for row in col[1]]
+        if len(used) != len(set(used)):
+            continue
+        columns = [col for col in columns if col not in hits]
+        span = (
+            min([x0, *(col[0][0] for col in hits)]),
+            max([x1, *(col[0][1] for col in hits)]),
+        )
+        columns.append((span, {r, *used}))
+    return sorted(span for span, _ in columns)
+
+
 def emit_table(lines: list[SuryaLine], *, y_tol: float = DEFAULT_ROW_Y_TOLERANCE) -> str:
-    rows = group_table_rows(lines, y_tol=y_tol)
+    """One line per table row, cells split by `` | ``.
+
+    A cell without text stays as an empty cell, so the values after it keep
+    their column. Rows with one cell are plain text, as wrapped lines are.
+    """
+    rows = group_table_rows([ln for ln in lines if ln.text.strip()], y_tol=y_tol)
+    columns = _table_columns(rows)
     out: list[str] = []
     for row in rows:
-        cells = [ln.text.strip() for ln in row if ln.text.strip()]
-        if cells:
-            out.append(" | ".join(cells))
+        texts = [ln.text.strip() for ln in row]
+        places = [
+            next(
+                (c for c, col in enumerate(columns)
+                 if _overlaps_x((ln.bbox[0], ln.bbox[2]), col)),
+                None,
+            )
+            for ln in row
+        ]
+        if len(row) > 1 and None not in places and places == sorted(set(places)):
+            cells = [""] * (places[-1] + 1)
+            for place, text in zip(places, texts):
+                cells[place] = text
+            texts = cells
+        out.append(" | ".join(texts).strip())
     return "\n".join(out)
 
 
 def _figure_text_reviewable(text: str) -> bool:
-    """True when dropped figure OCR looks like recipe text worth a review block."""
-    s = " ".join(text.split())
-    if len(s) < 40:
-        return False
-    words = _FIGURE_WORD_RE.findall(s)
-    if len(words) < 8 and not _FIGURE_QTY_UNIT_RE.search(s):
-        return False
-    if not words:
-        return False
-    distinct_ratio = len({w.lower() for w in words}) / len(words)
-    if distinct_ratio < 0.5:
-        return False
-    alpha_chars = sum(1 for c in s if c.isalpha())
-    if alpha_chars / max(len(s), 1) < 0.55:
-        return False
-    return len(words) >= 8 or bool(_FIGURE_QTY_UNIT_RE.search(s))
+    """True for any readable text on a photo: titles printed near it, tables, tips.
+
+    Only noise stays out: no real word, or a few words repeated many times.
+    """
+    words = _FIGURE_WORD_RE.findall(text)
+    if len(words) >= 8:
+        return len({w.lower() for w in words}) / len(words) >= 0.5
+    return any(len(w) >= 3 for w in words)
 
 
 def emit_figure(
@@ -243,7 +279,10 @@ def emit_figure(
     *,
     fig_id: str,
 ) -> tuple[str, str | None]:
-    """Emit empty figure markers; optional USER REVIEW block for recipe-like text.
+    """Emit empty figure markers, and a USER REVIEW block with the readable text.
+
+    The layout model often counts a recipe title next to a photo as part of it,
+    so text is never left out silently. Printed lines stay separate lines.
 
     Returns (markdown_chunk, dropped_text_or_None).
     """
@@ -253,7 +292,8 @@ def emit_figure(
         FIGURE_CLOSE,
     ]
     if dropped and _figure_text_reviewable(dropped):
-        parts.extend([REVIEW_FIGURE_BEGIN, dropped, REVIEW_FIGURE_END])
+        body = "\n".join(ln.text.strip() for ln in lines if ln.text.strip())
+        parts.extend([REVIEW_FIGURE_BEGIN, body, REVIEW_FIGURE_END])
     return "\n".join(parts), (dropped or None)
 
 
@@ -312,7 +352,7 @@ def assemble_layout_markdown(
         (b.position, b) for b in ordered if b.label in FIGURE_LABELS
     ]
     # Map figure position -> caption markdown (nearest figure wins).
-    caption_by_figure_pos: dict[int, str] = {}
+    captions_by_figure_pos: dict[int, list[str]] = {}
     unattached_captions: list[tuple[int, str]] = []
     for block in ordered:
         if block.label != LABEL_CAPTION:
@@ -323,7 +363,7 @@ def assemble_layout_markdown(
             unattached_captions.append((block.position, cap_md))
         else:
             fig_pos = figures_for_nearest[idx][0]
-            caption_by_figure_pos[fig_pos] = cap_md
+            captions_by_figure_pos.setdefault(fig_pos, []).append(cap_md)
 
     fig_counter = 0
     chunks: list[str] = []
@@ -351,9 +391,7 @@ def assemble_layout_markdown(
             chunks.append(fig_md)
             if dropped:
                 dropped_figure_text.append(dropped)
-            cap = caption_by_figure_pos.get(block.position)
-            if cap:
-                chunks.append(cap)
+            chunks.extend(captions_by_figure_pos.get(block.position, []))
             continue
         if block.label == LABEL_SECTION_HEADER:
             md = emit_section_header(block.lines)
