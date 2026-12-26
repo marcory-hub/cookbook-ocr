@@ -223,7 +223,9 @@ def _clean_surya_text(text: str) -> str:
 # ASCII slash: "1 1/2 cups", "23/4 cups".
 _FRAC_SLASH = "\u2044"
 _UNIT_KW = r"cup|cups|tsp|tbsp|teaspoon|teaspoons|tablespoon|tablespoons|pound|pounds|oz|lb|lbs|quart|pint|gallon|stick|sticks"
-_MIXED_FRAC_SLASH = re.compile(rf"(\d)(\d)[{_FRAC_SLASH}/](\d)")
+# A second digit after the slash means it is not a mixed number ("11/20",
+# "pages 671/672"). "0z" is a misread "oz", so "41/20z" is still 4½.
+_MIXED_FRAC_SLASH = re.compile(rf"(\d)(\d)[{_FRAC_SLASH}/](\d)(?:(?!\d)|(?=0z\b))")
 _BARE_FRAC_SLASH = re.compile(rf"(?<!\d)(\d)[{_FRAC_SLASH}](\d)(?!\d)")
 
 
